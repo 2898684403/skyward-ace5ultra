@@ -1,0 +1,16 @@
+[package]
+name = "skyward-binder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+
+# Only the phone's own binder driver is talked to through it, on no host.
+[target.'cfg(target_os = "android")'.dependencies]
+libc = { workspace = true }
+skyward-sys = { path = "../skyward-sys" }

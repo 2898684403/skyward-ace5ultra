@@ -1,0 +1,3 @@
+# keymint / gatekeeper 由 Skyward 自己的 [[service]] 启动（见 devices/plc110.toml）：
+# 只有在 Skyward 手里，它们才会被写进 recovery 的 VINTF 描述，servicemanager
+# 才肯让它们注册。init 这边只负责 mobicore（trustonic.rc）。

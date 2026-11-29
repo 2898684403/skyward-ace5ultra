@@ -1,0 +1,19 @@
+[package]
+name = "skyward-wifiprobe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "wifi-probe"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+libc = { workspace = true }
+skyward-block = { path = "../skyward-block" }
+skyward-modules = { path = "../skyward-modules" }
+skyward-sys = { path = "../skyward-sys" }

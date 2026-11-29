@@ -1,0 +1,188 @@
+# OnePlus Ace 5 Ultra / 一加 Ace 5 至尊版（PLC110）
+#   ro.product.model  = PLC110
+#   ro.product.device = OP60EDL1
+#   ro.board.platform = mt6991（天玑 9400+ / MT6991Z），ColorOS 16 / Android 16
+#
+# 这台手机没有独立的 recovery 分区：它的 recovery ramdisk 是 vendor_boot
+# 镜像里的一张表所命名的 RECOVERY 分片，bootloader 启动 recovery 时把这块
+# 分片压在 PLATFORM 分片上面，合成一份 initramfs。所以 skyward-pack 的
+# --stock 要给整个 vendor_boot 分区（例如从手机上 dd 出来的 vendor_boot_b.img），
+# 而不是 recovery.img；构建出来的镜像也刷回 vendor_boot 分区。
+
+[device]
+codename = "plc110"
+brand = "OnePlus"
+model = "OnePlus Ace 5 Ultra"
+ab = true
+soc = { hans = "天玑 9400+", hant = "天璣 9400+", en = "Dimensity 9400+" }
+# ro.build.display.id = PLC110_16.0.8.300(CN01)
+os_version_prop = "ro.build.display.id"
+
+[display]
+width = 1272
+height = 2800
+density = 560
+diagonal = 6.83
+
+# 分区上找内核模块的顺序。触摸驱动 oplus_bsp_synaptics_tcm2、面板驱动
+# panel_xn011_* / panel_x25n16_* 都已经在 vendor_boot 的
+# lib/modules/modules.load.recovery 里，第一阶段 init 就加载了，所以这里
+# 不需要再补 load。
+# system_dlkm 放最前：rfkill 的正确副本（和原厂内核 6.6.118 同源编译、签名
+# 匹配）只在 /system_dlkm/lib/modules/；vendor 里的同名副本是 6.6.66 的旧版，
+# 原厂内核开了模块签名保护，加载它只会 EPERM。
+[modules]
+load = ["conninfra"]
+sources = ["system_dlkm", "vendor", "vendor_dlkm", "vendor_boot"]
+
+# 触摸：Synaptics TouchComm（S3910，SPI6，物理节点
+# /devices/platform/soc/161d0000.spi6/spi_master/spi6/spi6.0）走 OPLUS 的
+# 一整套触摸层（oplus_bsp_tp_common / tp_custom / tp_tcm_S3910）。
+# 这套驱动的 framework_mode 默认就是 0，也就是驱动自己把上报算好交给
+# input 子系统，不需要像小米那样写 enable_touch_raw 去改上报方式。
+# 真机上如果触摸没反应，先看 /proc/touchpanel/framework_mode 和
+# /proc/touchpanel/probe_status。
+[touch]
+writes = []
+
+# persist 由 init 自己挂在 /mnt/vendor/persist（tee.rc 之前就挂好了），
+# 这里不要再让 Skyward 去查表重挂 —— 它的 fstab 里没有 persist 这一项，
+# 一查就失败，把后面所有程序都带下去。
+[partitions]
+mounted = []
+
+# 这台的原厂 recovery 把 logd 二进制裁掉了（init.rc 里留着 service logd
+# 的定义和三条 start，/system/bin/ 下却只有 logcat），所以 logcat 一直是
+# "could not connect to logd"。装好的系统分区里有现成的 logd：挂载后把它
+# 和它缺的库放到 init 找的位置，再走 ctl.start，keymint abort 的原因就
+# 能用 logcat 抓到了。库这台暂时不缺（libsysutils / libcap 原厂都有）。
+[logd]
+program = "/mnt/system/system/bin/logd"
+libraries = []
+
+# 解密 data 要 Trustonic TEE。mobicore 由 init 的 rc 拉起来（它得在 init 里，
+# 因为 TEE 会话要尽早建起来，而且它只认 /dev/mobicore，不需要 VINTF）。
+# keymint 和 gatekeeper 走这里：Skyward 启动它们，并把它们写进 recovery 的
+# VINTF 描述里，servicemanager 才肯让它们注册。
+# 注意用 ready_service 而不是 ready_hardware_service：这两个是 aidl 的
+# （注册到 /dev/binder 的 servicemanager），ready_hardware_service 走的是
+# hidl 的 /dev/hwbinder，而且它的名字格式是 package@interface/instance。
+[[service]]
+path = "/vendor/bin/hw/android.hardware.security.keymint@3.0-service.trustonic"
+libraries = ["/system/lib64", "/vendor/lib64"]
+user = "system"
+groups = ["system"]
+ready_service = "android.hardware.security.keymint.IKeyMintDevice/default"
+# 同一个进程按顺序注册这四个（真机日志里 servicemanager 亲口说的：主服务
+# 注册成功后紧接着找 IRemotelyProvisionedComponent，找不到它就拒，keymint
+# 随即无消息 SIGABRT —— 少一个都不行）。
+registers = [
+    "android.hardware.security.keymint.IRemotelyProvisionedComponent/default",
+    "android.hardware.security.secureclock.ISecureClock/default",
+    "android.hardware.security.sharedsecret.ISharedSecret/default",
+]
+
+[[service]]
+path = "/vendor/bin/hw/android.hardware.gatekeeper-service.trustonic"
+libraries = ["/system/lib64", "/vendor/lib64"]
+user = "system"
+groups = ["system"]
+ready_service = "android.hardware.gatekeeper.IGatekeeper/default"
+
+# WLAN：现在刷的是原厂内核 6.6.118，WiFi 驱动不再是 built-in：rfkill 在
+# system_dlkm（见 [modules] 的说明），wmt_chrdev 和 wlan_drv 在 vendor。
+# cfg80211/mac80211 还是内核 built-in（/proc/kallsyms 有一万多个符号），
+# 但它们依赖 rfkill —— 顺序由 skyward-modules 按依赖图排。
+# 正常启动的 bootloader 才会提供 WLAN 的共享内存；DT 就绪检查通过前，
+# 不运行 loader/assistant 或加载 WLAN 模块。下面的初始化配置保留供实测，
+# normal-boot handoff 后已在 recovery 实测上电成功。
+[wlan]
+ready_dt_node = "/proc/device-tree/wifi@40000000"
+# 正常系统实测 emi-addr 全零，8 字节 conninfra-emi-addr 非零。
+# 此处只检查 bootloader 提供的属性，不写入或硬编码其他机型的 EMI 地址。
+ready_dt_emi = "/proc/device-tree/wifi@40000000/conninfra-emi-addr"
+handoff_reboot = true
+loader = "/vendor/bin/conninfra_loader"
+# btmtk_uart_unify（BT 驱动）注册 BT 的 pre-cal 回调：conninfra 要 BT/WiFi
+# 两边回调都注册才触发 pre-cal（efuse 读校准），缺一边上电只会 10 秒超时。
+# bluetooth 必须放在 btmtk 之前（system_dlkm 的正版；btmtk 的依赖表指向
+# vendor 的旧副本，正版先装那个 insmod 会以 EEXIST 落空）。
+# 注意：mt6991-mt6681 不能加——recovery 里 insmod 它会把内核打崩。
+modules = ["rfkill", "bluetooth", "btmtk_uart_unify", "wmt_chrdev_wifi_connac3", "wlan_drv_gen4m_6991_6653"]
+# UART launcher 注册 BT 的 pre-cal 回调；仅加载 BT 模块不够。
+# assistant 先交付 NVRAM 与 XO 校准，再写 1 才能上电。
+writes = [{ path = "/dev/wmtWifi", value = "1" }]
+calibration_properties = [{ property = "vendor.service.connxo_nvram.file", value = "/mnt/vendor/nvdata/APCFG/APRDEB/CONNXO" }]
+interface = "wlan0"
+supplicant = "/vendor/bin/hw/wpa_supplicant"
+libraries = ["/system/lib64", "/vendor/lib64"]
+service = "android.hardware.wifi.supplicant.ISupplicant/default"
+probe = "http://connect.rom.miui.com/generate_204"
+# MTK 的 NVRAM 服务：读 nvdata 分区（/mnt/vendor/nvdata/APCFG/APRDEB）里的
+# WiFi 校准，读完设 vendor.mtk.nvram.ready=1。assistant 等 ready 才写 NVRAM。
+# 它 class hal，recovery 的 init 不会拉起 —— Skyward 在 assistant 之前起它，
+# 并先挂 nvdata、先告诉 servicemanager 它要注册的名字。
+# 注意这两行必须写在 [wlan] 表里（[wlan.assistant] 表头之前的键才归 wlan）。
+nvram = "/vendor/bin/hw/vendor.mediatek.hardware.nvram-service"
+nvram_service = "vendor.mediatek.hardware.nvram.INvram/default"
+
+[[wlan.calibration_services]]
+path = "/vendor/bin/uart_launcher"
+args = ["-f", "1", "-p", "/dev/ttyS3"]
+libraries = ["/system/lib64", "/vendor/lib64"]
+# Recovery 的 ttyS3 默认 root:root 0600；使用已实测的 root 启动方式。
+
+# wlan_assistant：OPPO 的 WiFi 初始化程序，原厂 rc（factory/meta 的
+# connectivity.common）里 user wifi、group system gps inet。它常驻不退出，
+# 由 Skyward 在模块加载后按上面的时序拉起（走 [wlan.assistant]，不走
+# [[service]] —— services::start 在 WiFi bring_up 之后，太晚了）。
+[wlan.assistant]
+path = "/vendor/bin/wlan_assistant"
+user = "wifi"
+groups = ["system", "gps", "inet"]
+
+# 6991 的装载器分工（实测）：conninfra_loader 下载 connsys 固件、探测
+# ADIE（chipid 0x6991）、设 vendor.connsys.driver.ready=yes（走上面的
+# loader，等 property）。wmt_loader 在原厂系统里根本没人启动（rc 里没有
+# 服务定义，只有工厂模式的 meta_init 提到），它是遗留程序，不起。
+
+# 备份 baseband / EFS 时带上的分区：MTK 这边的 NVRAM 叫 nvdata / nvcfg /
+# nvram，加上两块 protect 和 persist（传感器校准在这里），md_sec 是
+# OPLUS 自己的安全分区。
+[backup]
+efs = ["nvdata", "nvcfg", "nvram", "protect1", "protect2", "persist", "md_sec"]
+# data 里由安全世界自己维护、旧副本写回去就打不开的目录：
+#   vendor/mcRegistry   Trustonic TEE 的持久存储
+#   vendor/trusty       MTK TEE 的存储
+#   vendor/fingerprint  指纹模板（_ori 是原始备份）
+#   vendor/key_provisioning / vendor/secure_element / vendor/mediadrm
+#                       key 供应、eSE 状态、DRM 密钥
+data_skipped = [
+    "vendor/mcRegistry",
+    "vendor/trusty",
+    "vendor/fingerprint",
+    "vendor/fingerprint_ori",
+    "vendor/key_provisioning",
+    "vendor/secure_element",
+    "vendor/mediadrm",
+    "vendor/persist_hash",
+]
+
+# 手机自己在 data 里留日志和转储的目录，清日志时内容清掉、目录保留。
+[wipe]
+logs = [
+    "/data/aee_exp",
+    "/data/anr",
+    "/data/dumpsys",
+    "/data/oplus/bsp_kevent",
+    "/data/oplus/kevent",
+    "/data/oplus/heapdump",
+    "/data/vendor/aee_exp",
+    "/data/vendor/cam_alog",
+    "/data/vendor/cam_ulog",
+    "/data/vendor/connsyslog",
+    "/data/vendor/dumpsys",
+    "/data/vendor/log",
+    "/data/vendor/olog",
+    "/data/vendor/tombstones",
+]
