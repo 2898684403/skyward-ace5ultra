@@ -1,8 +1,5 @@
 //! 云原神：在沙箱里跑 WebKit（aera-browser-worker），从共享内存收画面帧，
 //! 直接铺到屏幕上，触摸按网页视口换算成坐标回传。
-//!
-//! 不需要 X，也不往 data 里装几百 MB 的 Chromium：`runtime` 会下载官方发布
-//! 的 40 MB `runtime.xz`，解到 data 上。已经放好 `runtime.xz` 时不联网。
 
 use crate::input::{Event, Inputs};
 use anyhow::{Context, Result, ensure};
@@ -13,22 +10,36 @@ use skyward_browser::sandbox::{BrowserSession, LaunchConfig};
 use skyward_net::http::Servers;
 use skyward_ui::app::{Key, Touch};
 use skyward_ui::{Canvas, Fonts, Rgba, Surface};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
 /// 云原神的手机版页面。
-const HOME_URL: &str = "https://ys.mihoyo.com/cloud/m/?utm_source=yuanshen_web";
+const HOME_URL: &str = "https://ys.mihoyo.com/cloud/";
 
-/// 预先放好的 WPE 运行时。有这个文件就不联网下载：
-///   adb push runtime.xz /data/local/tmp/skyward-browser/runtime.xz
-/// `/data` 在 recovery 里一直可读，不依赖 /sdcard 有没有解密。
-const PRELOAD_XZ: &str = "/data/local/tmp/skyward-browser/runtime.xz";
-
-/// 解压出来的 rootfs、jail 和临时文件都放 data 上：解一次就一直用，重启
-/// recovery 也不用重来（`/skyward/run` 是内存盘，重启就空）。
-const WORK: &str = "/data/local/tmp/skyward-browser";
+fn work_dir() -> Result<&'static Path> {
+    let data = Path::new("/data");
+    let work = Path::new("/data/local/tmp/skyward-browser");
+    if skyward_block::mount::is_mount_point(data)?
+        && skyward_block::mount::space(data).is_ok_and(|space| space.available > 0)
+        && std::fs::create_dir_all(work).is_ok()
+        && std::fs::metadata(work).is_ok_and(|meta| !meta.permissions().readonly())
+    {
+        return Ok(work);
+    }
+    let temporary = Path::new("/tmp/skyward-browser");
+    match std::fs::DirBuilder::new().mode(0o700).create(temporary) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = temporary.symlink_metadata()?;
+            ensure!(meta.is_dir() && meta.uid() == 0 && meta.mode() & 0o077 == 0, "临时浏览器目录权限异常");
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(temporary)
+}
 
 /// 网页视口大小（`skyward_browser::protocol::{VIEW_WIDTH, VIEW_HEIGHT}`）。
 const VIEW_W: f32 = 360.0;
@@ -40,13 +51,13 @@ const TICK: Duration = Duration::from_millis(8);
 pub fn run(surface: &mut impl Surface, inputs: &mut Inputs, fonts: &Fonts, servers: &Servers) -> Result<()> {
     let (w, h) = surface.size();
     let stop = AtomicBool::new(false);
-    let work = Path::new(WORK);
-    std::fs::create_dir_all(work).with_context(|| format!("make {}", work.display()))?;
+    let work = work_dir().context("准备浏览器缓存目录")?;
+    let _ = skyward_sys::kmsg(&format!("browser: work directory {}", work.display()));
 
     message(surface, fonts, "正在准备云原神…")?;
     let rootfs = {
-        let preload = Path::new(PRELOAD_XZ);
-        let cache = preload.is_file().then_some(preload);
+        let preload = work.join("runtime.xz");
+        let cache = preload.is_file().then_some(preload.as_path());
         let mut on_stage = |_s: PrepareStage| {};
         runtime::prepare_runtime(cache, work, servers.clone(), &stop, &mut on_stage).context("准备云原神运行时")?
     };
