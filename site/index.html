@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101827">
+  <title>PLC110 init_boot WLAN 修补</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; background: #101827; color: #e9eef8; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px; }
+    main { width: min(100%, 560px); padding: 30px; border: 1px solid #334155; border-radius: 20px; background: #182235; box-shadow: 0 24px 80px #0005; }
+    h1 { margin: 0 0 10px; font-size: clamp(1.5rem, 6vw, 2rem); }
+    p { color: #bcc8da; line-height: 1.65; }
+    .device { color: #7dd3fc; font-weight: 650; }
+    label { display: block; margin-top: 22px; font-weight: 650; }
+    input { display: block; width: 100%; margin-top: 10px; padding: 14px; border: 1px solid #52627a; border-radius: 12px; background: #101827; color: inherit; }
+    button, .download { display: block; width: 100%; margin-top: 16px; padding: 14px 18px; border: 0; border-radius: 12px; background: #38bdf8; color: #082032; text-align: center; text-decoration: none; font: inherit; font-weight: 750; cursor: pointer; }
+    button:disabled { opacity: .55; cursor: wait; }
+    .download { background: #4ade80; }
+    [hidden] { display: none !important; }
+    #status { min-height: 1.6em; margin-bottom: 0; }
+    .note { margin-top: 22px; padding: 14px; border-radius: 12px; background: #111b2a; font-size: .92rem; }
+    footer { margin-top: 20px; color: #91a0b5; font-size: .82rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>WLAN init_boot 修补</h1>
+    <p class="device">PLC110 · ColorOS 16.0.8.300 (CN01)</p>
+    <p>选择手机备份的原厂 <code>init_boot.img</code>。网页会在本机核对文件；通过后自动下载修补镜像。</p>
+    <label for="image">选择 init_boot 文件</label>
+    <input id="image" type="file" accept=".img,application/octet-stream">
+    <button id="patch" type="button">校验并修补</button>
+    <p id="status" role="status" aria-live="polite"></p>
+    <a id="download" class="download" href="init_boot_plc110_16.0.8.300_handoff.img" download="init_boot_plc110_16.0.8.300_handoff.img" hidden>下载修补后的 init_boot</a>
+    <div class="note">仅接受经过验证的 PLC110 原厂版本镜像（8 MiB）。文件不会上传到服务器。请勿使用其他版本、已修补文件或从网上下载的未知镜像。</div>
+    <footer>修补后请按设备对应方法刷入 init_boot；刷入错误分区可能导致设备无法启动。</footer>
+  </main>
+  <script>
+    const approvedStock = '53f8dc9be01470f6845e8bd2601f0657bf51bded3fb64605cf37b99d4b833da';
+    const approvedPatch = '069ff82e9b12315b1175d16040fda7b3209d7c31ad56033021f9bd955c03ac34';
+    const imageInput = document.querySelector('#image');
+    const button = document.querySelector('#patch');
+    const status = document.querySelector('#status');
+    const download = document.querySelector('#download');
+    const hex = bytes => [...new Uint8Array(bytes)].map(byte => byte.toString(16).padStart(2, '0')).join('');
+
+    button.addEventListener('click', async () => {
+      download.hidden = true;
+      const file = imageInput.files[0];
+      if (!file) { status.textContent = '请先选择 init_boot 文件。'; return; }
+      if (file.size !== 8388608) { status.textContent = '文件大小不正确：需要完整的 8 MiB 原厂分区镜像。'; return; }
+      if (!crypto.subtle) { status.textContent = '当前浏览器不支持安全校验，请使用最新版 Chrome、Edge 或 Safari。'; return; }
+      button.disabled = true;
+      status.textContent = '正在本机校验文件，请稍候…';
+      try {
+        const digest = hex(await crypto.subtle.digest('SHA-256', await file.arrayBuffer()));
+        if (digest !== approvedStock) { status.textContent = '校验失败：此文件不是已验证的 PLC110 原厂版本，未生成下载。'; return; }
+        const response = await fetch(download.href, { cache: 'no-store' });
+        if (!response.ok) throw new Error('无法读取修补文件');
+        const patched = await response.blob();
+        if (patched.size !== 8388608 || hex(await crypto.subtle.digest('SHA-256', await patched.arrayBuffer())) !== approvedPatch) {
+          throw new Error('网站上的修补文件校验失败');
+        }
+        const url = URL.createObjectURL(patched);
+        download.href = url;
+        download.hidden = false;
+        download.click();
+        status.textContent = '原厂镜像校验通过，修补文件已自动下载。';
+      } catch (error) {
+        status.textContent = `处理失败：${error.message}。请稍后重试。`;
+      } finally {
+        button.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
