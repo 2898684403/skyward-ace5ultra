@@ -28,11 +28,19 @@ export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$HOME/build/ndk}"
 export CARGO_TARGET_DIR="$TARGET_DIR"
 
 echo "== cargo ndk build (skyward) =="
-cargo ndk -t arm64-v8a --platform 30 build --release -p skyward -j 4
+cargo ndk -t arm64-v8a --platform 30 build --locked --release -p skyward -j 4
+RUSTFLAGS="-C target-feature=+crt-static" cargo ndk -t arm64-v8a --platform 30 build --locked --release -p skyward-system-init --target-dir "$TARGET_DIR/system-init" -j 4
+cargo build --locked --release -p skyward-pack -j 4
+
+render_args=()
+if [[ "${PLC110_RENDER:-1}" == 1 ]]; then
+  render_args+=(--plc110-render)
+fi
 
 echo "== pack =="
 OUT="$REPO/out/plc110-$VERSION.img"
 "$TARGET_DIR/release/skyward-pack" recovery \
+  "${render_args[@]}" \
   --stock "$STOCK_VB" \
   --binary "$TARGET_DIR/aarch64-linux-android/release/skyward" \
   --system-init "$TARGET_DIR/system-init/aarch64-linux-android/release/system-init" \

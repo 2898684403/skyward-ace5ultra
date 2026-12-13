@@ -89,6 +89,8 @@ enum Cmd {
         /// The monospaced typeface's licence, which goes with it.
         #[arg(long)]
         mono_license: PathBuf,
+        #[arg(long, help = "Allow Mesa JIT on the verified PLC110 ColorOS 16 recovery policy")]
+        plc110_render: bool,
         #[arg(long)]
         out: PathBuf,
     },
@@ -147,10 +149,14 @@ fn main() -> Result<()> {
             img.kernel = BootImage::read(&kernel)?.kernel;
             write(&out, &img, &img.to_bytes()?)
         }
-        Cmd::Recovery { stock, binary, system_init, config, font, mono, mono_license, out } => {
+        Cmd::Recovery { stock, binary, system_init, config, font, mono, mono_license, plc110_render, out } => {
             let size = partition_size(&stock)?;
             let image = std::fs::read(&stock).with_context(|| format!("read {}", stock.display()))?;
-            skyward_config::DeviceConfig::load(&config)?;
+            let device = skyward_config::DeviceConfig::load(&config)?;
+            if plc110_render {
+                ensure!(device.device.codename == "plc110" && VendorBootImage::is_vendor_boot(&image), "expected PLC110 vendor_boot");
+            }
+            let mut policies = 0;
             if VendorBootImage::is_vendor_boot(&image) {
                 // A phone without a recovery partition keeps the recovery's
                 // ramdisk in its vendor_boot image, as the fragment the table
@@ -167,6 +173,9 @@ fn main() -> Result<()> {
                     let mut rd = Ramdisk::decode(&fragment.data)?;
                     refuse_custom_recovery(&rd, &stock)?;
                     install(&mut rd, &binary, &system_init, &config, &font, &mono, &mono_license)?;
+                    if plc110_render {
+                        policies += enable_plc110_renderer(&mut rd)?;
+                    }
                     fragment.data = rd.encode()?;
                 }
                 // 原厂的模块清单在 PLATFORM 分片里（vendor_ramdisk），不在
@@ -177,10 +186,17 @@ fn main() -> Result<()> {
                     let before = platform.data.len();
                     let mut p = Ramdisk::decode(&platform.data)?;
                     strip_wmt(&mut p)?;
+                    if plc110_render {
+                        policies += enable_plc110_renderer(&mut p)?;
+                    }
                     platform.data = p.encode()?;
                     if platform.data.len() != before {
                         println!("platform ramdisk: {} bytes -> {} bytes (wmt_chrdev_wifi handed to wmt_loader)", before, platform.data.len());
                     }
+                }
+                if plc110_render {
+                    ensure!(policies > 0, "no PLC110 recovery policy found");
+                    println!("enabled Mesa JIT in {policies} verified ColorOS 16 policy copies");
                 }
                 let bytes = vb.to_bytes()?;
                 println!(
@@ -341,6 +357,23 @@ const TRUSTONIC_RC: &str = concat!(
     "    oneshot\n",
     "    seclabel u:r:recovery:s0\n",
 );
+
+fn enable_plc110_renderer(ramdisk: &mut Ramdisk) -> Result<usize> {
+    const STOCK_POLICY: &str = "b1fe048e0bd5567419d1c64a3c33b723b7244f8fef2813244a972e8c8e996820";
+    const RECOVERY_PROCESS_ALLOW: [u8; 12] = [0x7d, 4, 0x7d, 4, 2, 0, 1, 0, 0x7d, 0x7f, 0x25, 0];
+    const EXECMEM: u32 = 1 << 25;
+    let mut changed = 0;
+    for entry in ramdisk.entries.iter_mut().filter(|entry| entry.name == "sepolicy") {
+        ensure!(hex::encode(Sha256::digest(&entry.data)) == STOCK_POLICY, "unrecognized PLC110 policy, refusing to change it");
+        let offset = entry.data.windows(12).position(|record| record == RECOVERY_PROCESS_ALLOW)
+            .context("missing recovery process rule")?;
+        let permissions = &mut entry.data[offset + 8..offset + 12];
+        let current = u32::from_le_bytes(permissions[..].try_into()?);
+        permissions.copy_from_slice(&(current | EXECMEM).to_le_bytes());
+        changed += 1;
+    }
+    Ok(changed)
+}
 
 /// 把 wmt_chrdev_wifi 从模块清单里剔掉：原厂的 first stage 会抢在固件下载
 /// 之前加载它，那时 connsys 的固件还没进芯片，WiFi 上电只会得到

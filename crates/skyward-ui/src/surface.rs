@@ -10,6 +10,21 @@ pub trait Surface {
     /// on the panel and this one is on its way, so the next frame is drawn
     /// while this one goes out.
     fn present(&mut self, canvas: &Canvas) -> Result<()>;
+
+    /// 把一张引擎写的 `[B, G, R, A]` 画面按屏宽等比缩放直接铺进要送出去的
+    /// 那块缓冲，返回 `true` 表示这份实现接下了：画布那一遍就不用走了。
+    /// 铺好之后要 [`Surface::flush`] 才送到面板上——中间那一下留给调用方，
+    /// 它可以先把引擎借出去的那份画面还掉，引擎这才好在同一时刻画下一帧。
+    fn present_bgra(&mut self, src: &[u8], src_w: u32, src_h: u32) -> Result<bool> {
+        let _ = (src, src_w, src_h);
+        Ok(false)
+    }
+
+    /// 把刚铺好的那块缓冲送到面板上。没接 [`Surface::present_bgra`] 的
+    /// 实现什么也不做。
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
     /// Wait until the frame presented last is on the panel.
     fn settle(&mut self) -> Result<()>;
 }
@@ -841,6 +856,44 @@ pub mod kms {
         }
     }
 
+    impl KmsSurface {
+        /// 把刚铺好的那块缓冲送到面板上，并记下下一帧该写哪一块。
+        pub(super) fn commit(&mut self) -> Result<()> {
+            let buf = &self.bufs[self.back];
+            let mut req = atomic::AtomicModeReq::new();
+            for &(plane, fb_prop) in &self.planes {
+                req.add_property(plane, fb_prop, property::Value::Framebuffer(Some(buf.fb)));
+            }
+            let mut flags = AtomicCommitFlags::NONBLOCK | AtomicCommitFlags::PAGE_FLIP_EVENT;
+            if self.power != Power::On {
+                // The panel runs again, and coming on from off it would
+                // otherwise rest again as it last did.
+                if let Some((id, run, _)) = self.lp {
+                    req.add_property(self.conn, id, property::Value::UnsignedRange(run));
+                }
+            }
+            if self.power == Power::Off {
+                req.add_property(self.crtc, self.active, property::Value::Boolean(true));
+                req.add_property(self.crtc, self.mode_id, self.preferred);
+                if let Some((id, setup)) = self.spr {
+                    req.add_property(self.crtc, id, setup);
+                }
+                flags |= AtomicCommitFlags::ALLOW_MODESET;
+            }
+            self.settle()?;
+            self.card
+                .atomic_commit(flags, req)
+                .context(if self.power == Power::On { "flip" } else { "turn the display on" })?;
+            if self.power == Power::Off {
+                self.slow = self.fastest.is_some();
+            }
+            self.power = Power::On;
+            self.flipping = true;
+            self.back = (self.back + 1) % self.bufs.len();
+            Ok(())
+        }
+    }
+
     impl Surface for KmsSurface {
         fn size(&self) -> (u32, u32) {
             (self.w, self.h)
@@ -876,36 +929,71 @@ pub mod kms {
                     }
                 }
             }
-            let mut req = atomic::AtomicModeReq::new();
-            for &(plane, fb_prop) in &self.planes {
-                req.add_property(plane, fb_prop, property::Value::Framebuffer(Some(buf.fb)));
-            }
-            let mut flags = AtomicCommitFlags::NONBLOCK | AtomicCommitFlags::PAGE_FLIP_EVENT;
-            if self.power != Power::On {
-                // The panel runs again, and coming on from off it would
-                // otherwise rest again as it last did.
-                if let Some((id, run, _)) = self.lp {
-                    req.add_property(self.conn, id, property::Value::UnsignedRange(run));
-                }
-            }
-            if self.power == Power::Off {
-                req.add_property(self.crtc, self.active, property::Value::Boolean(true));
-                req.add_property(self.crtc, self.mode_id, self.preferred);
-                if let Some((id, setup)) = self.spr {
-                    req.add_property(self.crtc, id, setup);
-                }
-                flags |= AtomicCommitFlags::ALLOW_MODESET;
-            }
-            self.settle()?;
-            self.card.atomic_commit(flags, req).context(if self.power == Power::On { "flip" } else { "turn the display on" })?;
-            if self.power == Power::Off {
-                self.slow = self.fastest.is_some();
-            }
-            self.power = Power::On;
-            self.flipping = true;
-            self.back = (self.back + 1) % self.bufs.len();
-            Ok(())
+            self.commit()
         }
+
+        /// 引擎的帧直接铺进要送出去的那块缓冲：等比缩放、换序、补底一次做完，
+        /// 中间不再过一遍画布，每帧少搬两遍全屏。
+        fn present_bgra(&mut self, src: &[u8], src_w: u32, src_h: u32) -> Result<bool> {
+            let (sw, sh) = (src_w as usize, src_h as usize);
+            if sw == 0 || sh == 0 || src.len() < sw * sh * 4 {
+                return Ok(false);
+            }
+            // 按 32 位一个字搬：像素对像素，不逐字节取。共享内存那头没对齐就
+            // 让调用方走「先铺画布、再整屏送出去」那条路，不在这儿硬凑。
+            let (head, words, tail) = unsafe { src.align_to::<u32>() };
+            if !head.is_empty() || !tail.is_empty() {
+                return Ok(false);
+            }
+            let (w, h) = (self.w as usize, self.h as usize);
+            let scale = w as f32 / sw as f32;
+            let rows = ((sh as f32 * scale).round() as usize).min(h);
+            // 网页按屏幕宽度等比铺，铺不满的那一条上下各留一半黑：不拉伸，
+            // 也不让画面顶在上沿。
+            let top = (h - rows) / 2;
+            let order = self.order;
+            let buf = &self.bufs[self.back];
+            let pitch = buffer::Buffer::pitch(&buf.db) as usize;
+            let dst = unsafe { std::slice::from_raw_parts_mut(buf.map as *mut u32, buf.len / 4) };
+            let pitch = pitch / 4;
+            // 屏幕的每一列取帧里的哪一列，只在尺寸变化时算一次。
+            let cols: Vec<usize> = (0..w).map(|x| (x * sw / w).min(sw - 1)).collect();
+            // 同理，屏幕的每一行取帧里的哪一行。
+            let rows_at: Vec<usize> = (0..rows).map(|y| (y * sh / rows.max(1)).min(sh - 1)).collect();
+            let alpha = 0xff00_0000u32;
+            for (y, &sy) in rows_at.iter().enumerate() {
+                let srow = &words[sy * sw..][..sw];
+                let out = &mut dst[(top + y) * pitch..][..w];
+                match order {
+                    // 缓冲要的就是画布那个顺序（RGBA）：把引擎的 BGRA 换过来。
+                    Order::Rgba => {
+                        for (d, &sx) in out.iter_mut().zip(cols.iter()) {
+                            let v = srow[sx];
+                            *d = alpha | ((v & 0x0000_00ff) << 16) | (v & 0x0000_ff00) | ((v >> 16) & 0x0000_00ff);
+                        }
+                    }
+                    // 缓冲要的就是引擎那个顺序（BGRA）：只把 alpha 补实。
+                    Order::Bgra => {
+                        for (d, &sx) in out.iter_mut().zip(cols.iter()) {
+                            *d = alpha | (srow[sx] & 0x00ff_ffff);
+                        }
+                    }
+                }
+            }
+            // 上下那两条留黑。
+            for row in 0..top {
+                dst[row * pitch..][..w].fill(alpha);
+            }
+            for row in (top + rows)..h {
+                dst[row * pitch..][..w].fill(alpha);
+            }
+            Ok(true)
+        }
+
+        fn flush(&mut self) -> Result<()> {
+            self.commit()
+        }
+
 
         fn settle(&mut self) -> Result<()> {
             if self.flipping {

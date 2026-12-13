@@ -47,17 +47,18 @@ data 分区装几百 MB 的 Chromium。
     [移植笔记](docs/porting-notes-plc110.md#aera-browser-worker-的权限检查)）
   - fd 3 = 共享内存 memfd（`0x114DB00`，双帧槽）、fd 4 = `SOCK_SEQPACKET` IPC
   - `LD_PRELOAD` hook 调整导航策略；stderr 全量回传用于诊断
-- **extra-libs 运行时注库机制**：`/data/local/tmp/skyward-browser/extra-libs/` 下的库在
-  spawn 时 bind 进 jail（`*.json` 进 `icd.d`，其余进 `/usr/lib`），换库只 push 不刷机
 - **诊断设施**：子进程 stderr 捕获、jail 内探测行（uid/nnp/seccomp/dumpable/fd 状态）、
   dev 节点 bind 失败带 errno 上报
 
-### 🚧 进行中
+### ColorOS 16 软渲染移植（待真机验证）
 
-- **云原神出画面**：沙箱已通过，worker 进入 EGL 初始化；当前卡在 Vulkan loader 的
-  `vkCreateInstance` 段错误（`loader_log_instance_create_info` 读到被字符串污染的指针，
-  qemu-user 环境下已本地复现，待 gdb 精确定位）。修通后链路为：
-  **zink（GL）→ Vulkan loader → lavapipe（软渲染）**
+从 `skyward-ace5ultra-main-src-20261202.tar.gz` 的 ColorOS 17 版本移植了 Zink + lavapipe、
+KMS 直写和触摸坐标换算。保留原有云原神入口、C16 设备配置、WiFi 和解密流程。
+目前已完成 ARM64 编译、镜像打包和本地依赖解包验证。真机首帧、触摸和持续播放仍需测试。
+
+首次启动浏览器需要联网获取 9 个固定版本的 Alpine 包。也可以提前将这些包放入
+`/data/local/tmp/skyward-browser/gfx-cache/`。文件名与 SHA-256 见 `crates/skyward-browser/src/gfx.rs`。
+镜像站若下架旧版本，请使用匹配的离线包。运行时和图形库均可复用。
 
 ### ❌ 未实现 / 待办
 
@@ -80,6 +81,10 @@ data 分区装几百 MB 的 Chromium。
 ```bash
 scripts/build.sh            # 产物 out/plc110-*.img（vendor_boot 替换镜像）
 ```
+
+`scripts/build.sh` 默认启用 `--plc110-render`。打包器只对已核对的 C16 原厂策略增加
+`recovery` 域的 `execmem` 权限，供 Mesa JIT 使用。权限覆盖该域的所有进程。
+策略摘要不匹配时构建会停止。设置 `PLC110_RENDER=0` 可保留原厂策略，软渲染可能无法启动。
 
 字体子集再生成（换 UI 文案后）：
 

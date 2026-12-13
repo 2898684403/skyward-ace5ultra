@@ -51,10 +51,6 @@ struct ChildMounts {
     font_bind: Option<(&'static CStr, CString)>,
     /// jail 内要创建的目录（bind 挂点，stub 文件的父目录）。
     jail_dirs: Vec<CString>,
-    /// work_dir/extra-libs 里的附加库（如 lavapipe 软渲染栈）→ jail 内
-    /// /usr/lib/<名>；*.json 是 Vulkan ICD 描述，挂到 /usr/share/vulkan/icd.d/。
-    /// adb 以 shell 身份推不进 root 属主的 rootfs，bind 挂载零拷贝又免提权。
-    extra_binds: Vec<(CString, CString)>,
     dev_binds: [(&'static CStr, CString); 7],
 }
 
@@ -80,26 +76,8 @@ impl ChildMounts {
             }
             rootfs_binds.push((cstr(&entry.path())?, cstr(&jail.join(&name))?));
         }
-        let mut extra_binds = Vec::new();
-        let extras = cfg.work_dir.join("extra-libs");
-        if let Ok(entries) = fs::read_dir(&extras) {
-            for entry in entries.flatten() {
-                if !entry.file_type().is_ok_and(|t| t.is_file()) {
-                    continue;
-                }
-                let name = entry.file_name();
-                // ICD 描述挂 vulkan 目录，其余按库挂 /usr/lib。
-                let target = if name.to_string_lossy().ends_with(".json") {
-                    jail.join("usr/share/vulkan/icd.d").join(&name)
-                } else {
-                    jail.join("usr/lib").join(&name)
-                };
-                extra_binds.push((cstr(&entry.path())?, cstr(&target)?));
-            }
-        }
         Ok(Self {
             rootfs_binds,
-            extra_binds,
             jail: cstr(jail)?,
             jail_tmp: cstr(&jail.join("tmp"))?,
             jail_downloads: cstr(&jail.join("downloads"))?,
@@ -290,6 +268,18 @@ impl BrowserSession {
         None
     }
 
+    /// The frame `slot` (`0` or `1`) holds, in the order the engine wrote it:
+    /// little-endian `WPE_PIXEL_FORMAT_ARGB8888`, that is `[B, G, R, A]` a
+    /// pixel. It is borrowed, not copied: the engine pauses writes to the slot
+    /// until the frame is acknowledged, so a caller lays it on the screen and
+    /// acknowledges it, and nothing is moved twice.
+    pub fn frame(&self, slot: u32) -> &[u8] {
+        let idx = (slot as usize) % crate::protocol::FRAME_SLOTS;
+        let offset = idx * crate::protocol::FRAME_BYTES;
+        // SAFETY: `self.shm` maps `SHARED_BYTES = 2 * FRAME_BYTES`, and worker pauses writes to `slot` until `kAck`.
+        unsafe { std::slice::from_raw_parts(self.shm.add(offset), crate::protocol::FRAME_BYTES) }
+    }
+
     /// Copy and swizzle frame `slot` (`0` or `1`) into an `RGBA8` byte buffer (`FRAME_BYTES`).
     pub fn copy_frame_rgba(&self, slot: u32, dst: &mut [u8]) {
         let idx = (slot as usize) % crate::protocol::FRAME_SLOTS;
@@ -377,6 +367,14 @@ fn prepare_jail_stubs(rootfs: &Path, work_dir: &Path, dns_servers: &[Ipv4Addr]) 
         fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755))?;
     }
 
+    // 附加库（lavapipe 软渲染栈）先拷进 rootfs，再让 rootfs 整体 bind 进 jail。
+    // 以前是解出占位文件后单独 bind：占位文件要建在已经 bind 好的 /usr 里，
+    // 而 /usr 那时还没 remount ro，看着可行，实际 `usr` 这一层 bind 进来后
+    // 目录属性受源目录约束，占位文件建不出来，mount 就 ENOENT 静默跳过，
+    // Vulkan loader 于是找不到 ICD（VK_ERROR_INCOMPATIBLE_DRIVER）。
+    // 拷贝到 rootfs 里就简单了：jail 里的 /usr 就是这份 rootfs。
+    copy_extra_libs(work_dir, rootfs)?;
+
     let mut resolv = String::new();
     for ip in dns_servers {
         resolv.push_str(&format!("nameserver {ip}\n"));
@@ -390,6 +388,33 @@ fn prepare_jail_stubs(rootfs: &Path, work_dir: &Path, dns_servers: &[Ipv4Addr]) 
 
     fs::set_permissions(rootfs, fs::Permissions::from_mode(0o755))?;
     chown(rootfs, Some(0), Some(0))?;
+    Ok(())
+}
+
+/// 把 `work_dir/extra-libs` 里的附加库放进 rootfs 的 `usr/lib`，
+/// `*.json`（Vulkan ICD 描述）放进 `usr/share/vulkan/icd.d`。
+///
+/// 内容已经在 `gfx` 里校验过摘要，这里只搬字节。搬进 rootfs 而不是单独
+/// bind，是因为 jail 里 `/usr` 已经是 rootfs 的 bind，占位文件建不进去。
+fn copy_extra_libs(work_dir: &Path, rootfs: &Path) -> Result<()> {
+    let extras = work_dir.join("extra-libs");
+    for name in crate::gfx::library_names() {
+        let source = extras.join(name);
+        let is_icd = name.ends_with(".json");
+        let dir = if is_icd { rootfs.join("usr/share/vulkan/icd.d") } else { rootfs.join("usr/lib") };
+        fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
+        let target = dir.join(name);
+        match fs::remove_file(&target) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        if fs::hard_link(&source, &target).is_err() {
+            fs::copy(&source, &target).with_context(|| format!("install {}", target.display()))?;
+        }
+        fs::set_permissions(&target, fs::Permissions::from_mode(if is_icd { 0o644 } else { 0o755 }))?;
+    }
     Ok(())
 }
 
@@ -535,8 +560,8 @@ fn child_exec(mounts: &ChildMounts, memfd: RawFd, sock: RawFd, stderr_wr: RawFd)
         if libc::mount(c"tmpfs".as_ptr(), mounts.jail.as_ptr(), c"tmpfs".as_ptr(), libc::MS_NOSUID | libc::MS_NODEV, tmpfs_opts.as_ptr().cast()) != 0 {
             fail_child(b"mount jail tmpfs failed\n", 93);
         }
-        // runtime 内容逐个 bind 进 tmpfs。ro remount 统一放到最后：extra-libs
-        // 的占位文件要建在 usr bind 里面，必须趁它还可写时建。
+        // runtime 内容逐个 bind 进 tmpfs。ro remount 统一放到最后：字体
+        // 占位文件要建在 usr bind 里面，必须趁它还可写时建。
         for (src, dst) in &mounts.rootfs_binds {
             if libc::mkdir(dst.as_ptr(), 0o755) != 0 || libc::chmod(dst.as_ptr(), 0o755) != 0 {
                 fail_child(b"mkdir jail bind point failed\n", 93);
@@ -552,12 +577,6 @@ fn child_exec(mounts: &ChildMounts, memfd: RawFd, sock: RawFd, stderr_wr: RawFd)
         }
         // bind 目标必须存在：先建占位文件，bind 之后再由设备节点接管。
         for (_, dst) in &mounts.dev_binds {
-            let fd = libc::open(dst.as_ptr(), libc::O_CREAT | libc::O_WRONLY | libc::O_CLOEXEC, 0o644);
-            if fd >= 0 {
-                libc::close(fd);
-            }
-        }
-        for (_, dst) in &mounts.extra_binds {
             let fd = libc::open(dst.as_ptr(), libc::O_CREAT | libc::O_WRONLY | libc::O_CLOEXEC, 0o644);
             if fd >= 0 {
                 libc::close(fd);
@@ -593,13 +612,6 @@ fn child_exec(mounts: &ChildMounts, memfd: RawFd, sock: RawFd, stderr_wr: RawFd)
         if let Some((src, dst)) = &mounts.font_bind {
             let _ = libc::mount(src.as_ptr(), dst.as_ptr(), ptr::null(), libc::MS_BIND, ptr::null());
         }
-        for (src, dst) in &mounts.extra_binds {
-            if libc::mount(src.as_ptr(), dst.as_ptr(), ptr::null(), libc::MS_BIND, ptr::null()) != 0 {
-                write_errno_note(b"bind extra lib failed: ");
-            } else if libc::mount(ptr::null(), dst.as_ptr(), ptr::null(), libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY, ptr::null()) != 0 {
-                write_errno_note(b"remount extra lib ro failed: ");
-            }
-        }
         // 内容都挂完，runtime 各目录统一 ro。
         for (_, dst) in &mounts.rootfs_binds {
             if libc::mount(ptr::null(), dst.as_ptr(), ptr::null(), libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY, ptr::null()) != 0 {
@@ -613,6 +625,11 @@ fn child_exec(mounts: &ChildMounts, memfd: RawFd, sock: RawFd, stderr_wr: RawFd)
         }
         if libc::chdir(mounts.jail.as_ptr()) != 0 || libc::chroot(mounts.jail.as_ptr()) != 0 || libc::chdir(root_slash.as_ptr()) != 0 {
             fail_child(b"chroot jail failed\n", 96);
+        }
+        // 软渲染栈没进来时，Vulkan loader 只会报 VK_ERROR_INCOMPATIBLE_DRIVER，
+        // 看不出是缺文件还是别的原因；这里点名说清楚。
+        if libc::access(c"/usr/share/vulkan/icd.d/lvp_icd.aarch64.json".as_ptr(), libc::R_OK) != 0 {
+            write_errno_note(b"no lavapipe ICD description in the jail: ");
         }
 
         for cap in 0..=40 {
@@ -678,12 +695,24 @@ fn child_exec(mounts: &ChildMounts, memfd: RawFd, sock: RawFd, stderr_wr: RawFd)
             c"FONTCONFIG_PATH=/etc/fonts".as_ptr(),
             c"SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt".as_ptr(),
             // runtime 自带的是 freedreno（高通）；PLC110 是 MTK，硬件 Vulkan
-            // 不存在，指到 extra-libs 里的 lavapipe 软渲染。缺库时 loader 报
-            // 找不到 ICD，行为退回现状，不比没有更差。
+            // 不存在，指到 extra-libs 里的 lavapipe 软渲染。
             c"VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.aarch64.json".as_ptr(),
             c"VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.aarch64.json".as_ptr(),
             c"LIBGL_DRIVERS_PATH=/usr/lib/dri".as_ptr(),
             c"MESA_LOADER_DRIVER_OVERRIDE=zink".as_ptr(),
+            // lavapipe 把自己报成 CPU 类型的物理设备，zink 默认跳过 CPU 设备，
+            // 于是枚举得到设备却 `ZINK: failed to choose pdev`，EGL 还是起不来。
+            // 这个变量是 zink 认的「可以用 CPU 设备」开关（旧的 ZINK_USE_LAVAPIPE
+            // 已被它取代，二进制里就留着这句提示）。
+            c"LIBGL_ALWAYS_SOFTWARE=true".as_ptr(),
+            // 每一帧都是 lavapipe 现编译光影器画的：缓存落在 /tmp 的话每次
+            // 重开浏览器都要从头编译一遍，头几屏就一顿一顿的。放到 /profile
+            // 里，下一次（和下一次开机）直接命中。
+            c"MESA_SHADER_CACHE_DIR=/profile/mesa".as_ptr(),
+            c"MESA_SHADER_CACHE_MAX_SIZE=256M".as_ptr(),
+            c"MESA_GLSL_CACHE_DIR=/profile/mesa".as_ptr(),
+            // 别在交换时等垂直同步：这一头本来就跟不上屏，等它只是白等。
+            c"vblank_mode=0".as_ptr(),
             #[cfg(target_arch = "aarch64")]
             c"LD_PRELOAD=/usr/lib/libskyward_wpe_hook.so".as_ptr(),
             ptr::null(),

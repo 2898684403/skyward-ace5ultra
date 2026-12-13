@@ -6,7 +6,8 @@
 
 use crate::input::{Event, Inputs};
 use anyhow::{Context, Result, ensure};
-use skyward_browser::protocol::{Kind, Message, FRAME_BYTES};
+use skyward_browser::gfx::GfxStage;
+use skyward_browser::protocol::{HEIGHT, Kind, Message, WIDTH};
 use skyward_browser::runtime::{self, PrepareStage};
 use skyward_browser::sandbox::{BrowserSession, LaunchConfig};
 use skyward_net::http::Servers;
@@ -15,7 +16,7 @@ use skyward_ui::{Canvas, Fonts, Rgba, Surface};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// 云原神的手机版页面。
 const HOME_URL: &str = "https://ys.mihoyo.com/cloud/m/?utm_source=yuanshen_web";
@@ -53,6 +54,32 @@ pub fn run(surface: &mut impl Surface, inputs: &mut Inputs, fonts: &Fonts, serve
         return Ok(());
     }
 
+    message(surface, fonts, "正在准备渲染后端…")?;
+    {
+        let mut on_stage = |stage: GfxStage| {
+            let text = match stage {
+                GfxStage::Checking => None,
+                GfxStage::Downloading { package, done, total } => {
+                    let pct = (done * 100).checked_div(total).map_or(0, |p| p.min(100));
+                    Some(format!(
+                        "正在下载渲染后端 {}/{}（{pct}%）",
+                        package + 1,
+                        skyward_browser::gfx::package_count()
+                    ))
+                }
+                GfxStage::Unpacking => Some("正在解出渲染后端…".to_string()),
+            };
+            if let Some(text) = text {
+                let _ = message(surface, fonts, &text);
+            }
+        };
+        skyward_browser::gfx::ensure_extra_libs(work, servers, &stop, &mut on_stage)
+            .context("准备渲染后端")?;
+    }
+    if stop.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+
     message(surface, fonts, "正在启动网页引擎…")?;
     let dns = servers.lock().expect("DNS servers lock not poisoned").clone();
     ensure!(!dns.is_empty(), "请先连接 WiFi，等它拿到 DNS");
@@ -68,9 +95,7 @@ pub fn run(surface: &mut impl Surface, inputs: &mut Inputs, fonts: &Fonts, serve
     session.send(&Message::with_text(Kind::Open, HOME_URL)?)?;
 
     let mut canvas = Canvas::new(w, h);
-    let mut frame = vec![0u8; FRAME_BYTES];
     let mut last_touch: Option<(i32, i32)> = None;
-    let mut last_paint = Instant::now();
 
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -107,14 +132,20 @@ pub fn run(surface: &mut impl Surface, inputs: &mut Inputs, fonts: &Fonts, serve
             }
         }
         if let Some(seq) = latest {
-            session.copy_frame_rgba(seq, &mut frame);
+            let frame = session.frame(seq);
+            let direct = surface.present_bgra(frame, WIDTH, HEIGHT)?;
+            if !direct {
+                blit(&mut canvas, frame, w, h);
+            }
             let mut ack = Message::new(Kind::Ack);
             ack.sequence = seq;
             session.send(&ack)?;
-            blit(&mut canvas, &frame, w, h);
-            surface.present(&canvas)?;
-            last_paint = Instant::now();
-        } else if last_paint.elapsed() > TICK {
+            if direct {
+                surface.flush()?;
+            } else {
+                surface.present(&canvas)?;
+            }
+        } else {
             thread::sleep(TICK);
         }
 
@@ -133,7 +164,9 @@ pub fn run(surface: &mut impl Surface, inputs: &mut Inputs, fonts: &Fonts, serve
 /// 屏幕坐标换成网页视口坐标。
 fn to_view(x: f32, y: f32, w: u32, h: u32) -> (i32, i32) {
     let vx = (x / w as f32 * VIEW_W).round().clamp(0.0, VIEW_W) as i32;
-    let vy = (y / h as f32 * VIEW_H).round().clamp(0.0, VIEW_H) as i32;
+    let rows = shown_rows(w, h);
+    let top = (h - rows) / 2;
+    let vy = ((y - top as f32) / rows as f32 * VIEW_H).round().clamp(0.0, VIEW_H) as i32;
     (vx, vy)
 }
 
@@ -144,24 +177,20 @@ fn touch(kind: Kind, x: i32, y: i32) -> Message {
     m
 }
 
-/// 把 1080×2100 的网页帧缩放到屏幕大小铺满（最近邻）。
-fn blit(canvas: &mut Canvas, frame: &[u8], w: u32, h: u32) {
-    let (fw, fh) = (1080usize, 2100usize);
-    if frame.len() < fw * fh * 4 {
-        return;
-    }
+fn shown_rows(width: u32, height: u32) -> u32 {
+    ((HEIGHT as f32 * (width as f32 / WIDTH as f32)).round() as u32).min(height)
+}
+
+fn blit(canvas: &mut Canvas, frame: &[u8], width: u32, height: u32) {
+    let rows = shown_rows(width, height);
+    let top = (height - rows) / 2;
     canvas.clear(Rgba { r: 0, g: 0, b: 0, a: 255 });
-    let need = (w as usize) * (h as usize) * 4;
-    if canvas.data.len() < need {
-        return;
-    }
-    for y in 0..h as usize {
-        let src_row = (y * fh / h as usize) * fw * 4;
-        let dst_row = y * w as usize * 4;
-        for x in 0..w as usize {
-            let s = src_row + (x * fw / w as usize) * 4;
-            let d = dst_row + x * 4;
-            canvas.data[d..d + 4].copy_from_slice(&frame[s..s + 4]);
+    for row in 0..rows {
+        let source = row * HEIGHT / rows * WIDTH;
+        for column in 0..width {
+            let offset = ((source + column * WIDTH / width) * 4) as usize;
+            let dest = (((top + row) * width + column) * 4) as usize;
+            canvas.data[dest..dest + 4].copy_from_slice(&[frame[offset + 2], frame[offset + 1], frame[offset], 255]);
         }
     }
 }

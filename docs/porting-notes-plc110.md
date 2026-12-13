@@ -82,9 +82,12 @@
   worker 的 IPC 端关了）。
 - jail 内没有 `/dev/kmsg`：chroot 之后的诊断输出走**父进程的 stderr pipe**
   （父进程 `take_stderr` 能读出来）；chroot 之前的失败可以直接 `fail_child` 带 errno。
-- **extra-libs 机制**：`/data/local/tmp/skyward-browser/extra-libs/` 下的文件在 spawn 时
-  bind 进 jail（`*.json` → `/usr/share/vulkan/icd.d/`，其余 → `/usr/lib/`），
-  stub 占位文件建在 usr bind 里（注意 bind 共享底层 inode，占位文件会留在 rootfs 本体，
-  但会被后续 bind 覆盖）。换库只需 adb push，不用重刷 recovery。
+- **extra-libs** 只安装清单中的 14 个文件。校验 SHA-256 后，在挂载只读目录前将库硬链接到
+  rootfs 的 `usr/lib`，ICD 描述放入 `usr/share/vulkan/icd.d`。跨文件系统时改用复制。
+- C16 的两个 ramdisk 分片使用相同的 `sepolicy`。用 libsepol 解析此版本后，确认 recovery
+  类型编号为 1149，process 类编号为 2，execmem 权限编号为 26。打包器校验完整策略摘要后，
+  只修改这条 allow 记录的第 25 位（从零计）。其他版本需要重新核对。
+- 用 `SKYWARD_GFX_APKS=/path/to/apks cargo test --release -p skyward-browser unpack_cached_packages -- --ignored`
+  可离线验证 9 个包和 14 个解出文件的摘要。
 - runtime（AERA 官方 v1.5.6）是**高通专用栈**：freedreno ICD + kgsl/ion。MTK 机型
   硬件 Vulkan 不存在，软渲染用 Alpine 的 lavapipe（同为 musl，兼容）。
