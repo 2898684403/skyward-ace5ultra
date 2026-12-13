@@ -5,7 +5,8 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 
 /// Where GitHub answers which release of Skyward is the newest.
-pub const LATEST: &str = "https://api.github.com/repos/kirklin/skyward/releases/latest";
+pub const LATEST: &str = "https://api.github.com/repos/2898684403/skyward-ace5ultra/releases/latest";
+pub const PLC110_STOCK_BUILD: &str = "PLC110_16.0.8.300(CN01)";
 
 /// The version of GitHub's API the answer is read as.
 const API_VERSION: &str = "2022-11-28";
@@ -81,7 +82,14 @@ pub fn newest(answer: &str, codename: &str, running: &str) -> Result<Newest> {
     // Each zip is named skyward-, the tag, the phone's codename, and the
     // stock build the image is made on.
     let start = format!("skyward-{tag}-{codename}-");
-    let build = match release.assets.into_iter().find(|a| a.name.starts_with(&start) && a.name.ends_with(".zip")) {
+    let plc110_package = format!("{start}16.0.8.300.zip");
+    let build = match release.assets.into_iter().find(|a| {
+        if codename == "plc110" {
+            a.name == plc110_package
+        } else {
+            a.name.starts_with(&start) && a.name.ends_with(".zip")
+        }
+    }) {
         None => None,
         Some(a) => {
             let sha256 = a.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).with_context(|| format!("GitHub gives no SHA-256 of {}", a.name))?;
@@ -226,6 +234,16 @@ mod tests {
         assert_eq!(newest(ANSWERED_013, "fuxi", "0.1.2").unwrap().build, None, "a phone the release has no zip for");
         assert_eq!(newest(ANSWERED_013, "ish", "0.1.2").unwrap().build, None, "the start of another phone's codename");
         assert_eq!(newest(ANSWERED_013, "SHA256SUMS", "0.1.2").unwrap().build, None);
+    }
+
+    #[test]
+    fn plc110_uses_the_package_for_its_stock_build() {
+        let other_build = ANSWERED_013.replace("ishtar-OS3.0.308.0.WMACNXM.zip", "plc110-16.0.9.300.zip");
+        assert!(newest(&other_build, "plc110", "0.1.2").unwrap().build.is_none());
+        let compatible = other_build.replace("16.0.9.300.zip", "16.0.8.300.zip");
+        let update = newest(&compatible, "plc110", "0.1.2").unwrap();
+        assert!(update.newer);
+        assert_eq!(update.build.unwrap().name, "skyward-v0.1.3-plc110-16.0.8.300.zip");
     }
 
     #[test]

@@ -26,7 +26,14 @@ pub fn unzip(path: &Path) -> Result<Vec<u8>> {
 
 /// Check that `image` is Skyward, packed for the phone `codename` names.
 pub fn check(image: &[u8], codename: &str) -> Result<()> {
-    let config = image::device_config(&mut Cursor::new(image)).context("look into the image")?.context("the image is not Skyward")?;
+    let config = if codename == "plc110" {
+        let vendor = skyward_bootimg::VendorBootImage::parse(image).context("read the PLC110 vendor_boot image")?;
+        let recovery = vendor.fragment(skyward_bootimg::vendor::RECOVERY).context("the image has no recovery fragment")?;
+        let ramdisk = skyward_bootimg::Ramdisk::decode(&recovery.data).context("read the recovery fragment")?;
+        ramdisk.find(skyward_config::ramdisk::CONFIG).context("the image is not Skyward")?.data.clone()
+    } else {
+        image::device_config(&mut Cursor::new(image)).context("look into the image")?.context("the image is not Skyward")?
+    };
     let config = std::str::from_utf8(&config).context("the image's device configuration is not text")?;
     let named = skyward_config::codename(config).context("read the image's device configuration")?;
     ensure!(named == codename, "the image is Skyward for {named}, not for {codename}");
@@ -54,6 +61,11 @@ pub fn slots(dir: &Path, next: Slot) -> Result<Vec<Slot>> {
 pub fn write(dir: &Path, image: &[u8], slots: &[Slot], progress: &mut dyn FnMut(u64, u64)) -> Result<()> {
     let devices: Vec<PathBuf> = slots.iter().map(|&slot| image::device(dir, PARTITION, slot)).collect();
     image::flash(&mut Cursor::new(image), image.len() as u64, &devices, progress)
+}
+
+pub fn write_plc110(dir: &Path, image: &[u8], slot: Slot, progress: &mut dyn FnMut(u64, u64)) -> Result<()> {
+    let partition = image::device(dir, "vendor_boot", slot);
+    image::flash(&mut Cursor::new(image), image.len() as u64, &[partition], progress)
 }
 
 #[cfg(test)]

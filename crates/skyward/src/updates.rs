@@ -335,6 +335,13 @@ fn write(path: &Path, codename: &str, tell: &dyn Fn(Event)) -> End {
     let ready = || -> Result<(Vec<u8>, Vec<Slot>)> {
         let image = upgrade::unzip(path)?;
         upgrade::check(&image, codename)?;
+        if codename == "plc110" {
+            let slot = skyward_vab::current_slot()?.context("cannot identify the running slot")?;
+            let props = skyward_info::installed_props(slot)?;
+            anyhow::ensure!(props.get("ro.build.display.id").map(String::as_str) == Some(github::PLC110_STOCK_BUILD),
+                "this update requires {} on the running slot", github::PLC110_STOCK_BUILD);
+            return Ok((image, vec![slot]));
+        }
         let next = skyward_vab::boot::next_slot().context("ask which slot starts next")?;
         Ok((image, upgrade::slots(dir, next)?))
     };
@@ -343,12 +350,17 @@ fn write(path: &Path, codename: &str, tell: &dyn Fn(Event)) -> End {
         Err(e) => return End::NotWritten(format!("{e:#}")),
     };
     let mut told: Option<Instant> = None;
-    let written = upgrade::write(dir, &image, &slots, &mut |done, total| {
+    let mut progress = |done, total| {
         if done == total || told.is_none_or(|t| t.elapsed() >= PROGRESS_EVERY) {
             tell(Event::Writing { done, total });
             told = Some(Instant::now());
         }
-    });
+    };
+    let written = if codename == "plc110" {
+        upgrade::write_plc110(dir, &image, slots[0], &mut progress)
+    } else {
+        upgrade::write(dir, &image, &slots, &mut progress)
+    };
     let _ = skyward_sys::kmsg(&format!("Skyward's build written to {slots:?}: {written:?}"));
     match written {
         Ok(()) => End::Updated(slots),
